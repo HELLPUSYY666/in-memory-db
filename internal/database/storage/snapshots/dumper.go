@@ -9,26 +9,32 @@ import (
 )
 
 type Snapshotable interface {
-	Dump() error
+	Dump(checkPointID uint64) error
 	Load() error
 }
 
-type HashBasedPartitionDumper struct {
-	mu       sync.Mutex
-	engine   *inmemory.HashBasedPartitionMapEngine
-	dumpDir  string
-	dumpFile string
+type Deleter interface {
+	DeleteSegments(to uint64) <-chan error
 }
 
-func NewHashBasedPartitionDumper(dumpDir, dumpFile string, engine *inmemory.HashBasedPartitionMapEngine) *HashBasedPartitionDumper {
+type HashBasedPartitionDumper struct {
+	mu              sync.Mutex
+	engine          *inmemory.HashBasedPartitionMapEngine
+	segmentsDeleter Deleter
+	dumpDir         string
+	dumpFile        string
+}
+
+func NewHashBasedPartitionDumper(dumpDir, dumpFile string, engine *inmemory.HashBasedPartitionMapEngine, segmentsDeleter Deleter) *HashBasedPartitionDumper {
 	return &HashBasedPartitionDumper{
-		engine:   engine,
-		dumpDir:  dumpDir,
-		dumpFile: dumpFile,
+		engine:          engine,
+		segmentsDeleter: segmentsDeleter,
+		dumpDir:         dumpDir,
+		dumpFile:        dumpFile,
 	}
 }
 
-func (d *HashBasedPartitionDumper) Dump() error {
+func (d *HashBasedPartitionDumper) Dump(checkPointID uint64) error {
 	buckets := d.engine.GetBuckets()
 	dump := make([]map[string]string, len(buckets))
 	wg := sync.WaitGroup{}
@@ -44,8 +50,15 @@ func (d *HashBasedPartitionDumper) Dump() error {
 		}(index, partition)
 	}
 	wg.Wait()
-
-	return d.writeDump(dump)
+	if err := d.writeDump(dump); err != nil {
+		return err
+	}
+	reply := d.segmentsDeleter.DeleteSegments(checkPointID)
+	err := <-reply
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 func (d *HashBasedPartitionDumper) writeDump(

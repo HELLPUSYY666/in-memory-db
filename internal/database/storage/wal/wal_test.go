@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -348,4 +349,53 @@ func TestFlushBatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteSegmentsTo(t *testing.T) {
+	dir := t.TempDir()
+	writeSegment(t, dir, "segment_43.log", "SET a 1 0\nSET b 2 0\n")
+	writeSegment(t, dir, "segment_44.log", "DEL a\n")
+	writeSegment(t, dir, "segment_45.log", "SET c 3 0\nSET d 4 0\n")
+
+	wal := newTestWAL(t, dir)
+	if err := wal.listSegments(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.deleteSegmentsTo(45); err != nil {
+		t.Fatal(err)
+	}
+	segments, err := os.ReadDir(wal.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segsIDs := make([]uint64, 0)
+	for _, segmentV := range segments {
+		if segmentV.IsDir() {
+			continue
+		}
+		name := segmentV.Name()
+		s, ok := strings.CutPrefix(name, "segment_")
+		if !ok {
+			continue
+		}
+		s, ok = strings.CutSuffix(s, ".log")
+		if !ok {
+			continue
+		}
+		id, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		segsIDs = append(segsIDs, id)
+	}
+
+	firstSegment := segsIDs[0]
+	lastSegment := segsIDs[len(segsIDs)-1]
+	if firstSegment != lastSegment {
+		t.Fatalf("want only one segment")
+	}
+	if lastSegment != 45 {
+		t.Fatal("incorrect delete")
+	}
+
 }

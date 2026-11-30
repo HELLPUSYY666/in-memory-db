@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"in-memory-key-value-db/internal/database/storage/expiry"
 	"strconv"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -25,15 +26,17 @@ type Compute struct {
 	wal         LogEvent
 	changeChan  chan struct{}
 	expiryEvent chan expiry.ExpiryEvent
+	gate        *sync.RWMutex
 	log         *zap.Logger
 }
 
-func NewCompute(storage Storage, log *zap.Logger, wal LogEvent, changeChan chan struct{}, expiryEvent chan expiry.ExpiryEvent) *Compute {
+func NewCompute(storage Storage, log *zap.Logger, wal LogEvent, changeChan chan struct{}, expiryEvent chan expiry.ExpiryEvent, gate *sync.RWMutex) *Compute {
 	return &Compute{
 		storage:     storage,
 		wal:         wal,
 		changeChan:  changeChan,
 		expiryEvent: expiryEvent,
+		gate:        gate,
 		log:         log,
 	}
 }
@@ -68,6 +71,8 @@ func (c *Compute) Handle(input string) (string, error) {
 			Time: d,
 		}
 
+		c.gate.RLock()
+		defer c.gate.RUnlock()
 		done := c.wal.Append(query.Command, query.Arguments...)
 		if err := <-done; err != nil {
 			c.log.Error("wal write failed", zap.Error(err))
@@ -92,6 +97,8 @@ func (c *Compute) Handle(input string) (string, error) {
 
 	case DelCommand:
 		c.changeChan <- struct{}{}
+		c.gate.RLock()
+		defer c.gate.RUnlock()
 		done := c.wal.Append(query.Command, query.Arguments...)
 		if err := <-done; err != nil {
 			c.log.Error("wal write failed", zap.Error(err))

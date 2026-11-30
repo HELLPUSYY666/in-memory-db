@@ -15,6 +15,20 @@ import (
 	"go.uber.org/zap"
 )
 
+type CheckpointReply struct {
+	ID  uint64
+	Err error
+}
+
+type CheckpointRequest struct {
+	reply chan CheckpointReply
+}
+
+type deleteSegmentRequest struct {
+	to   uint64
+	done chan error
+}
+
 type FileInterface interface {
 	Write(b []byte) (n int, err error)
 	Sync() error
@@ -33,6 +47,8 @@ type WAL struct {
 	segments             []segment
 	FlushingBatchTimeout time.Duration
 	events               chan record
+	checkpoint           chan CheckpointRequest
+	deleteSegment        chan deleteSegmentRequest
 	fOpenFile            func(name string, flag int, perm os.FileMode) (FileInterface, error)
 }
 
@@ -43,8 +59,10 @@ type segment struct {
 }
 
 type Worker struct {
-	log    *zap.Logger
-	events chan record
+	log           *zap.Logger
+	events        chan record
+	checkpoint    chan CheckpointRequest
+	deleteSegment chan deleteSegmentRequest
 }
 
 type record struct {
@@ -67,13 +85,15 @@ func NewWAL(cfg *config.Config, log *zap.Logger, fOpenFile func(name string, fla
 		DataDir:              dir,
 		FlushingBatchTimeout: cfg.Engine.WAl.FlushingBatchTimeout,
 		events:               make(chan record, 100),
+		checkpoint:           make(chan CheckpointRequest, 1),
+		deleteSegment:        make(chan deleteSegmentRequest, 1),
 		fOpenFile:            fOpenFile,
 	}
 	return w, nil
 }
 
 func (w *WAL) Start(ctx context.Context, flushEvent chan struct{}) {
-	worker := newWorker(w.log, w.events)
+	worker := newWorker(w.log, w.events, w.checkpoint, w.deleteSegment)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -244,10 +264,22 @@ func (w *WAL) flushAndNotify() {
 	}
 }
 
-func newWorker(log *zap.Logger, events chan record) *Worker {
+func (w *WAL) getLastSegmentID() (uint64, error) {
+	if len(w.segments) == 0 || w.isSegmentFull() {
+		if err := w.rotateSegment(); err != nil {
+			return 0, err
+		}
+	}
+	currSegment := &w.segments[len(w.segments)-1]
+	return uint64(currSegment.id), nil
+}
+
+func newWorker(log *zap.Logger, events chan record, checkpoint chan CheckpointRequest, deleteSegment chan deleteSegmentRequest) *Worker {
 	return &Worker{
-		log:    log,
-		events: events,
+		log:           log,
+		events:        events,
+		checkpoint:    checkpoint,
+		deleteSegment: deleteSegment,
 	}
 }
 
@@ -269,6 +301,23 @@ func (w *Worker) run(ctx context.Context, wal *WAL, flushEvent chan struct{}) {
 			wal.Offset++
 			if wal.isBatchFull() {
 				wal.flushAndNotify()
+			}
+		case req := <-w.checkpoint:
+			id, err := wal.getLastSegmentID()
+			if err != nil {
+				w.log.Error("failed to find id of last segment")
+				req.reply <- CheckpointReply{ID: 0, Err: err}
+				continue
+			}
+			req.reply <- CheckpointReply{ID: id, Err: nil}
+			w.log.Info("got checkpoint event",
+				zap.Uint64("segment id", id),
+			)
+		case delSegment := <-w.deleteSegment:
+			if err := wal.deleteSegmentsTo(delSegment.to); err != nil {
+				delSegment.done <- err
+			} else {
+				delSegment.done <- nil
 			}
 		case <-ticker.C:
 			if len(wal.Batch) > 0 {
@@ -339,6 +388,12 @@ func (w *WAL) Append(cmd string, args ...string) <-chan error {
 	return done
 }
 
+func (w *WAL) Checkpoint() <-chan CheckpointReply {
+	reply := make(chan CheckpointReply, 1)
+	w.checkpoint <- CheckpointRequest{reply: reply}
+	return reply
+}
+
 func (w *WAL) closeFile(file FileInterface) {
 	if err := file.Close(); err != nil {
 		w.log.Error("failed to close file", zap.Error(err))
@@ -359,4 +414,64 @@ func deleteCorruptedFileData(file FileInterface, delStart int64) error {
 		return err
 	}
 	return nil
+}
+
+func (w *WAL) deleteSegmentsTo(to uint64) error {
+	segs := make([]segment, 0)
+	segments, err := os.ReadDir(w.DataDir)
+	if err != nil {
+		return err
+	}
+	for _, segmentV := range segments {
+		if segmentV.IsDir() {
+			continue
+		}
+		name := segmentV.Name()
+		s, ok := strings.CutPrefix(name, "segment_")
+		if !ok {
+			continue
+		}
+		s, ok = strings.CutSuffix(s, ".log")
+		if !ok {
+			continue
+		}
+		id, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		if id < to {
+			err := os.Remove(filepath.Join(w.DataDir, segmentV.Name()))
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := segmentV.Info()
+		if err != nil {
+			return err
+		}
+		segs = append(segs, segment{
+			id:   id,
+			size: info.Size(),
+			path: filepath.Join(w.DataDir, segmentV.Name()),
+		})
+	}
+	slices.SortFunc(segs, func(a, b segment) int {
+		return cmp.Compare(a.id, b.id)
+	})
+	for i := 1; i < len(segs); i++ {
+		if segs[i].id == segs[i-1].id+1 {
+			continue
+		} else {
+			return fmt.Errorf("segment %d missing", segs[i-1].id+1)
+		}
+	}
+	w.segments = segs
+	return nil
+}
+
+func (w *WAL) DeleteSegments(to uint64) <-chan error {
+	done := make(chan error, 1)
+	w.deleteSegment <- deleteSegmentRequest{to: to, done: done}
+	return done
 }

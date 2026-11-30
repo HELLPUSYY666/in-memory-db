@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"in-memory-key-value-db/internal/config"
@@ -40,6 +41,7 @@ func main() {
 	changeChan := make(chan struct{}, 100)
 	forcedFlush := make(chan struct{}, 1)
 	expiryEvent := make(chan expiry.ExpiryEvent, 100)
+	gate := &sync.RWMutex{}
 
 	go func() {
 		sig := <-sigChan
@@ -69,21 +71,8 @@ func main() {
 	cache := inmemory.NewCache(&cfg.Cache)
 	engine := inmemory.NewHashBasedPartitionMapEngine(ctx, cache, walLog, log)
 
-	// REPLAY DATA WITH ENGINE
-	if err := walLog.Replay(engine.Apply); err != nil {
-		log.Error("WAL is corrupted", zap.Error(err))
-		return
-	}
-	walLog.Start(ctx, forcedFlush)
-
-	// Storage
-	store := storage.NewStorage(engine, log)
-
-	// Compute
-	comp := compute.NewCompute(store, log, walLog, changeChan, expiryEvent)
-
 	// DUMPER
-	dumper := snapshots.NewHashBasedPartitionDumper(cfg.Engine.Snapshot.DataDir, cfg.Engine.Snapshot.DBFileName, engine)
+	dumper := snapshots.NewHashBasedPartitionDumper(cfg.Engine.Snapshot.DataDir, cfg.Engine.Snapshot.DBFileName, engine, walLog)
 
 	// SNAPSHOT
 	snapshotWorker := snapshots.NewSnapshot(dumper, log)
@@ -95,8 +84,21 @@ func main() {
 				)
 			}
 		}()
-		snapshotWorker.Fork(ctx, cfg, changeChan, forcedFlush)
+		snapshotWorker.Fork(ctx, cfg, changeChan, forcedFlush, walLog, gate)
 	}()
+
+	// REPLAY DATA WITH ENGINE
+	if err := walLog.Replay(engine.Apply); err != nil {
+		log.Error("WAL is corrupted", zap.Error(err))
+		return
+	}
+	walLog.Start(ctx, forcedFlush)
+
+	// Storage
+	store := storage.NewStorage(engine, log)
+
+	// Compute
+	comp := compute.NewCompute(store, log, walLog, changeChan, expiryEvent, gate)
 
 	// Expiry
 	expiryWorker := expiry.NewWorker(log, expiryEvent)

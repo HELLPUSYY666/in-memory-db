@@ -4,10 +4,16 @@ import (
 	"context"
 	"fmt"
 	"in-memory-key-value-db/internal/config"
+	"in-memory-key-value-db/internal/database/storage/wal"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 )
+
+type checkPoint interface {
+	Checkpoint() <-chan wal.CheckpointReply
+}
 
 type Snapshot struct {
 	changesCnt int
@@ -28,7 +34,7 @@ func NewSnapshot(engine Snapshotable, logger *zap.Logger) *Snapshot {
 	}
 }
 
-func (s *Snapshot) Fork(ctx context.Context, cfg *config.Config, change <-chan struct{}, forcedFlush chan struct{}) {
+func (s *Snapshot) Fork(ctx context.Context, cfg *config.Config, change <-chan struct{}, forcedFlush chan struct{}, checkPoint checkPoint, gate *sync.RWMutex) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
@@ -48,7 +54,16 @@ func (s *Snapshot) Fork(ctx context.Context, cfg *config.Config, change <-chan s
 			for _, rule := range cfg.Engine.Snapshot.Save {
 				if s.changesCnt >= rule.Changes &&
 					time.Since(lastSave) >= rule.Seconds {
-					if err := s.engine.Dump(); err != nil {
+					gate.Lock()
+					checkPoint := checkPoint.Checkpoint()
+					reply := <-checkPoint
+					if reply.Err != nil {
+						s.logger.Error("cant make get checkpoint to segment", zap.Error(reply.Err))
+						gate.Unlock()
+						break
+					}
+					gate.Unlock()
+					if err := s.engine.Dump(reply.ID); err != nil {
 						s.logger.Error(fmt.Sprintf("error to make dump with %d changes", s.changesCnt), zap.Error(err))
 					}
 					forcedFlush <- struct{}{}
