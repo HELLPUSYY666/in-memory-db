@@ -110,7 +110,7 @@ func NewElem(key, value string) *Elem {
 	}
 }
 
-func NewData(ctx context.Context, cache *Cache, wal LogEvent, log *zap.Logger) *Data {
+func newData(cache *Cache, wal LogEvent, log *zap.Logger) *Data {
 	n := runtime.NumCPU()
 
 	limitPerPartition := cache.limit / uint64(n)
@@ -125,20 +125,28 @@ func NewData(ctx context.Context, cache *Cache, wal LogEvent, log *zap.Logger) *
 			log:   log,
 		}
 		d.buckets[i] = p
+	}
+	return d
+}
 
+func checkPartitionsLimit(ctx context.Context, partitions []*Partition) {
+	for _, p := range partitions {
 		go func(part *Partition) {
 			part.checkPartitionLimit(ctx)
 		}(p)
 	}
-	return d
+}
+
+func (e *HashBasedPartitionMapEngine) StartEviction(ctx context.Context) {
+	checkPartitionsLimit(ctx, e.GetPartitions())
 }
 
 type HashBasedPartitionMapEngine struct {
 	data *Data
 }
 
-func NewHashBasedPartitionMapEngine(ctx context.Context, cache *Cache, wal LogEvent, log *zap.Logger) *HashBasedPartitionMapEngine {
-	return &HashBasedPartitionMapEngine{data: NewData(ctx, cache, wal, log)}
+func NewHashBasedPartitionMapEngine(cache *Cache, wal LogEvent, log *zap.Logger) *HashBasedPartitionMapEngine {
+	return &HashBasedPartitionMapEngine{data: newData(cache, wal, log)}
 }
 
 func (e *HashBasedPartitionMapEngine) Set(key, value string) {
@@ -196,7 +204,7 @@ func (e *HashBasedPartitionMapEngine) Scan(cursor int) []string {
 	panic("not implemented")
 }
 
-func (e *HashBasedPartitionMapEngine) GetBuckets() []*Partition {
+func (e *HashBasedPartitionMapEngine) GetPartitions() []*Partition {
 	return e.data.buckets
 }
 

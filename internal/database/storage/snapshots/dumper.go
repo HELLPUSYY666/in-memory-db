@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"encoding/json"
+	"errors"
 	inmemory "in-memory-key-value-db/internal/database/storage/in_memory"
 	"os"
 	"path/filepath"
@@ -35,12 +36,12 @@ func NewHashBasedPartitionDumper(dumpDir, dumpFile string, engine *inmemory.Hash
 }
 
 func (d *HashBasedPartitionDumper) Dump(checkPointID uint64) error {
-	buckets := d.engine.GetBuckets()
-	dump := make([]map[string]string, len(buckets))
+	partitions := d.engine.GetPartitions()
+	dump := make([]map[string]string, len(partitions))
 	wg := sync.WaitGroup{}
-	wg.Add(len(buckets))
+	wg.Add(len(partitions))
 
-	for index, partition := range buckets {
+	for index, partition := range partitions {
 		go func(
 			index int,
 			partition *inmemory.Partition,
@@ -120,6 +121,9 @@ func (d *HashBasedPartitionDumper) Load() error {
 
 	data, err := os.ReadFile(dumpPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 

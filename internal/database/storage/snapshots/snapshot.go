@@ -23,9 +23,6 @@ type Snapshot struct {
 }
 
 func NewSnapshot(engine Snapshotable, logger *zap.Logger) *Snapshot {
-	if err := engine.Load(); err != nil {
-		logger.Error("error while loading dump", zap.Error(err))
-	}
 	return &Snapshot{
 		changesCnt: 0,
 		lastSave:   time.Now(),

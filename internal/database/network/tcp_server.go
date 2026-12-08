@@ -3,6 +3,7 @@ package network
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"in-memory-key-value-db/internal/config"
 	"net"
@@ -56,6 +57,10 @@ func (s *TCPServer) Start(ctx context.Context, handler Handler) error {
 				wg.Wait()
 				return nil
 			}
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+
 			s.log.Error("error while accepting connection", zap.String("error", err.Error()))
 			continue
 		}

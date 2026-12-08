@@ -30,7 +30,9 @@ func helperNewPartitionEngine(ctx context.Context) *HashBasedPartitionMapEngine 
 	testCache := &Cache{
 		limit: _defaultCacheLimit,
 	}
-	return NewHashBasedPartitionMapEngine(ctx, testCache, noopWAL{}, noopLogger)
+	engine := NewHashBasedPartitionMapEngine(testCache, noopWAL{}, noopLogger)
+	engine.StartEviction(ctx)
+	return engine
 }
 
 func benchMixedParallel(b *testing.B, get func(string) (string, bool), set func(string, string), writePct int) {
